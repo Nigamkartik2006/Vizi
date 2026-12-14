@@ -49,7 +49,7 @@ function getStorageTargets(project) {
   ];
   return candidates
     .map((item) => (typeof item === "string" ? item : item?.storagePath || item?.url))
-    .filter(Boolean);
+    .filter((target) => Boolean(target) && !target.startsWith("data:"));
 }
 
 export default function ProjectList() {
@@ -220,6 +220,7 @@ export default function ProjectList() {
                       src={previewUrl}
                       alt={project.projectName || "Project preview"}
                       fill
+                      unoptimized={previewUrl.startsWith("data:")}
                       sizes="(max-width: 768px) 100vw, 50vw"
                       className="object-cover"
                     />

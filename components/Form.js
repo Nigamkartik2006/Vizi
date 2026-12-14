@@ -21,6 +21,56 @@ async function uploadProjectAsset(file, path) {
   return { name: file.name, url, storagePath: path };
 }
 
+/** Compresses an image in the browser to a compact JPEG data URL for Firestore fallback. */
+async function compressImageToDataUrl(file, maxWidth = 960, quality = 0.78) {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new window.Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Could not read image "${file.name}".`));
+      el.src = objectUrl;
+    });
+
+    const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D context is unavailable.");
+    ctx.drawImage(img, 0, 0, width, height);
+
+    return { name: file.name, url: canvas.toDataURL("image/jpeg", quality) };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function isStorageUnavailableError(err) {
+  const code = err?.code || "";
+  return (
+    code === "storage/unknown" ||
+    code === "storage/bucket-not-found" ||
+    code === "storage/project-not-found" ||
+    code === "storage/unauthorized"
+  );
+}
+
+/** Uploads an image to Storage, falling back to a compressed data URL if Storage isn't enabled. */
+async function uploadImageWithFallback(file, path) {
+  try {
+    return await uploadProjectAsset(file, path);
+  } catch (err) {
+    if (isStorageUnavailableError(err)) {
+      return await compressImageToDataUrl(file);
+    }
+    throw err;
+  }
+}
+
 const initialFormState = {
   projectName: "",
   description: "",
@@ -96,28 +146,57 @@ export default function Form() {
       const projectId = Date.now().toString();
       const basePath = `projects/${projectId}`;
 
+      const uploadBinaryOrExplain = async (file, path) => {
+        try {
+          return await uploadProjectAsset(file, path);
+        } catch (err) {
+          if (isStorageUnavailableError(err)) {
+            throw new Error(
+              'Firebase Storage is not enabled on project "viziproject" yet. Enable Storage in Firebase Console to upload files or videos, or submit with only a thumbnail/images.'
+            );
+          }
+          throw err;
+        }
+      };
+
       const [uploadedThumbnail, uploadedImages, uploadedFiles, uploadedVideo] =
         await Promise.all([
           thumbnail
-            ? uploadProjectAsset(
+            ? uploadImageWithFallback(
                 thumbnail,
                 `${basePath}/thumbnail/${thumbnail.name}`
               )
             : Promise.resolve(null),
           Promise.all(
             images.map((img, index) =>
-              uploadProjectAsset(img, `${basePath}/images/${index}-${img.name}`)
+              uploadImageWithFallback(
+                img,
+                `${basePath}/images/${index}-${img.name}`
+              )
             )
           ),
           Promise.all(
             files.map((file, index) =>
-              uploadProjectAsset(file, `${basePath}/files/${index}-${file.name}`)
+              uploadBinaryOrExplain(
+                file,
+                `${basePath}/files/${index}-${file.name}`
+              )
             )
           ),
           video
-            ? uploadProjectAsset(video, `${basePath}/video/${video.name}`)
+            ? uploadBinaryOrExplain(video, `${basePath}/video/${video.name}`)
             : Promise.resolve(null),
         ]);
+
+      const inlineImageBytes = [uploadedThumbnail, ...uploadedImages]
+        .filter((item) => item?.url?.startsWith("data:"))
+        .reduce((sum, item) => sum + item.url.length, 0);
+
+      if (inlineImageBytes > 750000) {
+        throw new Error(
+          "Selected images exceed Firestore fallback limit (~750 KB). Enable Firebase Storage in Firebase Console or upload fewer/smaller images."
+        );
+      }
 
       await setDoc(doc(db, "ViziProjects", projectId), {
         ...formData,
